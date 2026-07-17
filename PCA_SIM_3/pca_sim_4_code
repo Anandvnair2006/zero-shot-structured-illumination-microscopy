@@ -1,0 +1,615 @@
+"""
+SIM Baseline Reconstruction — Ablation Model A
+================================================
+A clean DIP-based SIM reconstruction pipeline used as the ablation
+baseline. Simpler than the full AMP-DIP version: no confidence weighting,
+no adaptive passband mask, no per-step prior scheduling. Just:
+
+    total_loss = data_loss + tv_weight * TV(x_hat)
+
+with learnable per-orientation kx, ky, phase, mod_depth parameters and
+a UNet DIP network generating x_hat.
+
+Produces outputs 01–08:
+  01_raw_frames.png
+  02_fft_magnitudes.png
+  03_dip_trajectory.png
+  04_spatial_resolution_proof.png
+  05_fourier_domain_expansion.png
+  06_final_comparison_report.png
+  07_ssim_vs_iteration.png
+  08_baseline_diagnostic.png
+
+Final reconstruction saved as baseline_reconstruction.tif.
+SSIM / PSNR printed under "BASELINE RESULTS (ABLATION MODEL A)".
+"""
+
+import os
+import glob
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from torch.utils.data import Dataset
+import matplotlib.pyplot as plt
+import tifffile as tiff
+from skimage.metrics import structural_similarity as ssim_metric
+from skimage.metrics import peak_signal_noise_ratio as psnr_metric
+from skimage.registration import phase_cross_correlation
+from skimage.exposure import match_histograms
+from scipy.ndimage import shift as ndimage_shift
+
+# ── Output directory ──────────────────────────────────────────────────
+OUTPUT_DIR = '/kaggle/working/sim_baseline_outputs'
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# ── Reproducibility ───────────────────────────────────────────────────
+torch.manual_seed(42)
+np.random.seed(42)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+# =====================================================================
+# PART 1: Data Loading
+# =====================================================================
+
+class SIMDataset(Dataset):
+    """
+    Loads a 15-frame raw SIM acquisition stack. If the path is missing,
+    generates a synthetic mock stack for pipeline smoke-testing.
+    Normalization is applied once here so all downstream code works in
+    [0, 1] range.
+    """
+    def __init__(self, raw_stack_path=None, obj_shape=(1024, 1024)):
+        self.obj_shape = obj_shape
+        if raw_stack_path is None or not os.path.exists(raw_stack_path):
+            print(f"[!] {raw_stack_path} not found. Generating mock SIM stack...")
+            OH, OW = obj_shape
+            RH, RW = OH // 2, OW // 2
+            x_mock = np.zeros((OH, OW), dtype=np.float32)
+            for i in range(16, OH - 24, 48):
+                x_mock[i:i+4, :] = 1.0
+                x_mock[:, i:i+4] = 1.0
+            raw_stack = np.zeros((15, RH, RW), dtype=np.float32)
+            kx = [0.12, 0.08, -0.08]
+            ky = [0.0,  0.08,  0.08]
+            phases = [0, 2*np.pi/5, 4*np.pi/5, 6*np.pi/5, 8*np.pi/5]
+            idx = 0
+            Y, X = np.meshgrid(np.arange(RH), np.arange(RW), indexing='ij')
+            for o in range(3):
+                for p in range(5):
+                    pat = 1.0 + 0.6 * np.cos(2*np.pi*(kx[o]*X + ky[o]*Y) + phases[p])
+                    raw_stack[idx] = (x_mock[::2, ::2] * pat
+                                      + np.random.normal(0, 0.15, (RH, RW)))
+                    idx += 1
+            raw_np = raw_stack
+        else:
+            print(f"[*] Loading raw SIM stack: {raw_stack_path}")
+            raw_np = tiff.imread(raw_stack_path).astype(np.float32)
+
+        raw_np = (raw_np - raw_np.min()) / (raw_np.max() - raw_np.min() + 1e-8)
+        self.raw_stack = torch.from_numpy(raw_np).float()
+
+    def __len__(self): return 1
+    def __getitem__(self, idx): return self.raw_stack
+
+
+def analyze_and_visualize_properties(raw_stack, output_dir=OUTPUT_DIR):
+    """Outputs 01 and 02: raw frames and FFT magnitudes."""
+    raw_np = raw_stack.numpy()
+    widefield = np.mean(raw_np, axis=0)
+
+    fft_mags = [np.log(np.abs(np.fft.fftshift(np.fft.fft2(raw_np[i]))) + 1e-5)
+                for i in range(15)]
+
+    fig, axes = plt.subplots(3, 5, figsize=(16, 9))
+    for i in range(15):
+        axes[i//5, i%5].imshow(raw_np[i], cmap='magma')
+        axes[i//5, i%5].axis('off')
+    plt.suptitle("Raw 15-Frame SIM Measurement Stack", fontsize=14, weight='bold')
+    plt.savefig(f"{output_dir}/01_raw_frames.png", bbox_inches='tight')
+    plt.close()
+
+    fig, axes = plt.subplots(3, 5, figsize=(16, 9))
+    for i in range(15):
+        axes[i//5, i%5].imshow(fft_mags[i], cmap='viridis')
+        axes[i//5, i%5].axis('off')
+    plt.suptitle("Fourier Spectrum Passbands (Moiré Frequency Containment)",
+                 fontsize=14, weight='bold')
+    plt.savefig(f"{output_dir}/02_fft_magnitudes.png", bbox_inches='tight')
+    plt.close()
+
+    return widefield
+
+# =====================================================================
+# PART 2: PCA-SIM Parameter Estimation
+# =====================================================================
+
+def extract_parameters_pcasim(raw_stack, obj_shape=(1024, 1024)):
+    """
+    Uses PCA on each 5-phase orientation group to estimate the dominant
+    illumination spatial frequencies. Converts FFT peak offsets from
+    raw-frame coordinates to object-grid coordinates using the actual
+    grid ratio (not a hardcoded constant).
+    """
+    print("\n[*] Executing PCA-SIM Parameter Estimation...")
+    kx_list, ky_list = [], []
+    _, H, W = raw_stack.shape
+    OH, OW = obj_shape
+    scale_y, scale_x = OH / H, OW / W
+    center_y, center_x = H // 2, W // 2
+
+    for angle_idx in range(3):
+        frames = raw_stack[angle_idx*5 : (angle_idx+1)*5]
+        frames_flat = frames.reshape(5, -1)
+        centered = frames_flat - torch.mean(frames_flat, dim=0, keepdim=True)
+        _, _, V = torch.linalg.svd(centered, full_matrices=False)
+
+        pc1, pc2 = V[0].reshape(H, W), V[1].reshape(H, W)
+        complex_pc = pc1 + 1j * pc2
+        fft_pc = torch.fft.fftshift(torch.fft.fft2(complex_pc))
+        magnitude = torch.abs(fft_pc)
+
+        Y, X = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')
+        dist = torch.sqrt((Y - center_y)**2 + (X - center_x)**2)
+        magnitude[dist < 15] = 0
+
+        max_idx = torch.argmax(magnitude)
+        peak_y, peak_x = int(max_idx // W), int(max_idx % W)
+
+        ky_val = float(peak_y - center_y) * scale_y
+        kx_val = float(peak_x - center_x) * scale_x
+        kx_list.append(kx_val)
+        ky_list.append(ky_val)
+        print(f"    -> Orientation {angle_idx+1}: "
+              f"kx={kx_val:.2f}, ky={ky_val:.2f} "
+              f"(raw offset: dx={peak_x-center_x}, dy={peak_y-center_y})")
+
+    phases_init = [0.0, 2*np.pi/5, 4*np.pi/5, 6*np.pi/5, 8*np.pi/5]
+    return kx_list, ky_list, phases_init
+
+# =====================================================================
+# PART 3: Forward Model with Learnable Optical Parameters
+# =====================================================================
+
+class SIMBaselineForwardModel(nn.Module):
+    """
+    Physical SIM forward model. Unlike the AMP version, ALL per-orientation
+    parameters (kx, ky, phases, mod_depth) are learnable nn.Parameters from
+    the start — no freeze/unfreeze cycle — to keep this baseline simple.
+
+    The illumination pattern is recomputed every forward() call (not cached)
+    so that gradients through kx/ky/phases actually affect the pattern.
+    """
+    def __init__(self, kx_list, ky_list, phases_list,
+                 image_shape=(1024, 1024), raw_shape=(512, 512), device='cpu'):
+        super().__init__()
+        self.H, self.W = image_shape
+        self.raw_shape = raw_shape
+        self.device = device
+        self.n_orient = 3
+        self.n_phase  = 5
+
+        # Per-orientation learnable kx, ky (shape: [3])
+        self.kx = nn.Parameter(torch.tensor(kx_list, dtype=torch.float32, device=device))
+        self.ky = nn.Parameter(torch.tensor(ky_list, dtype=torch.float32, device=device))
+
+        # Per-frame learnable phase offsets (shape: [15]) — initialized from
+        # PCA-estimated phases (same phase per orientation, 5-step spacing)
+        phases_np = np.array([phases_list[p] for _ in range(3) for p in range(5)],
+                             dtype=np.float32)
+        self.phases = nn.Parameter(torch.tensor(phases_np, device=device))
+
+        # Per-orientation learnable modulation depth (shape: [3])
+        self.mod_depth = nn.Parameter(torch.full((3,), 0.6, dtype=torch.float32,
+                                                  device=device))
+
+        # PSF sigma — learnable, initialized from a reasonable estimate
+        self.register_buffer('sigma_init', torch.tensor(1.87, dtype=torch.float32))
+        self.sigma = nn.Parameter(torch.tensor(1.87, dtype=torch.float32, device=device))
+
+        # Fixed pixel grids (in [0,1]) — stored as buffers so they move to
+        # the correct device automatically.
+        Y_g, X_g = torch.meshgrid(torch.linspace(0, 1, self.H, device=device),
+                                   torch.linspace(0, 1, self.W, device=device),
+                                   indexing='ij')
+        self.register_buffer('Y_grid', Y_g)
+        self.register_buffer('X_grid', X_g)
+
+        Xp, Yp = torch.meshgrid(torch.linspace(-5, 5, 21),
+                                 torch.linspace(-5, 5, 21), indexing='ij')
+        self.register_buffer('X_psf', Xp.to(device))
+        self.register_buffer('Y_psf', Yp.to(device))
+
+    def build_illumination_patterns(self):
+        """Recomputed every call so kx/ky/phases gradients propagate."""
+        patterns = []
+        frame_idx = 0
+        for o in range(self.n_orient):
+            for p in range(self.n_phase):
+                pat = 1.0 + self.mod_depth[o] * torch.cos(
+                    2 * np.pi * (self.kx[o] * self.X_grid
+                                 + self.ky[o] * self.Y_grid)
+                    + self.phases[frame_idx]
+                )
+                patterns.append(pat.unsqueeze(0))
+                frame_idx += 1
+        return torch.cat(patterns, dim=0)   # [15, H, W]
+
+    def forward(self, x):
+        """
+        x: [1, 1, H, W] object estimate
+        returns: [1, 15, rH, rW] predicted raw frames
+        """
+        patterns = self.build_illumination_patterns()   # [15, H, W]
+        modulated = x * patterns.unsqueeze(0)           # [1, 15, H, W]
+
+        b, m, h, w = modulated.shape
+        flat = modulated.view(b*m, 1, h, w)
+
+        # Gaussian PSF kernel (recomputed so sigma gradient flows)
+        psf_k = torch.exp(-(self.X_psf**2 + self.Y_psf**2)
+                           / (2 * self.sigma**2 + 1e-8))
+        psf_k = psf_k / psf_k.sum()
+        psf = psf_k.unsqueeze(0).unsqueeze(0)
+
+        padded  = F.pad(flat, [10, 10, 10, 10], mode='reflect')
+        blurred = F.conv2d(padded, psf).view(b, m, h, w)
+
+        return F.interpolate(blurred, size=self.raw_shape,
+                             mode='bilinear', align_corners=False)
+
+# =====================================================================
+# PART 4: DIP Network (U-Net)
+# =====================================================================
+
+class UNetDIP(nn.Module):
+    """
+    DIP-style U-Net with InstanceNorm (not BatchNorm — DIP runs with
+    batch size 1 on a fixed noise input, making BatchNorm's running
+    statistics unreliable).
+    """
+    def __init__(self, in_channels=1, out_channels=1):
+        super().__init__()
+        def blk(ic, oc):
+            return nn.Sequential(
+                nn.Conv2d(ic, oc, 3, padding=1),
+                nn.InstanceNorm2d(oc, affine=True),
+                nn.LeakyReLU(0.2, inplace=True),
+                nn.Conv2d(oc, oc, 3, padding=1),
+                nn.InstanceNorm2d(oc, affine=True),
+                nn.LeakyReLU(0.2, inplace=True),
+            )
+        self.d1  = blk(in_channels, 32);  self.p1 = nn.MaxPool2d(2)
+        self.d2  = blk(32, 64);           self.p2 = nn.MaxPool2d(2)
+        self.bot = blk(64, 128)
+        self.u2  = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+        self.dec2 = blk(128+64, 64)
+        self.u1  = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+        self.dec1 = blk(64+32,  32)
+        self.out  = nn.Sequential(nn.Conv2d(32, out_channels, 1), nn.Sigmoid())
+
+    def forward(self, x):
+        s1 = self.d1(x)
+        s2 = self.d2(self.p1(s1))
+        b  = self.bot(self.p2(s2))
+        d2 = self.dec2(torch.cat([self.u2(b), s2], 1))
+        d1 = self.dec1(torch.cat([self.u1(d2), s1], 1))
+        return self.out(d1)
+
+# =====================================================================
+# PART 5: TV Regularizer
+# =====================================================================
+
+def tv_loss(img):
+    """Anisotropic Total Variation."""
+    dx = torch.abs(img[:, :, :, 1:] - img[:, :, :, :-1])
+    dy = torch.abs(img[:, :, 1:, :] - img[:, :, :-1, :])
+    return torch.mean(dx) + torch.mean(dy)
+
+# =====================================================================
+# PART 6: Training Loop — Baseline DIP
+# =====================================================================
+
+def train_sim_baseline(raw_stack, forward_model, iterations=2000,
+                        tv_weight=0.01, lr_dip=0.008, lr_optical=0.003,
+                        device='cpu'):
+    """
+    Baseline training: data_loss + tv_weight * TV(x_hat).
+    No confidence weighting, no adaptive priors, no warm-up phase.
+    kx/ky/phases/mod_depth/sigma are all learnable from iteration 1.
+
+    Logs every 100 iterations:
+        Iter XXXX | Total: X.XXXXX | Data: X.XXXXX | TV: X.XXXXX
+            -> mod[0]: X.XXX | phase[0]: X.XXX | kx[0]: X.X
+    """
+    print("\n--- Baseline DIP Optimization (Ablation Model A) ---")
+
+    dip_net   = UNetDIP(in_channels=1, out_channels=1).to(device)
+    z         = torch.randn(1, 1, forward_model.H, forward_model.W, device=device) * 0.1
+
+    # Separate optimizers so the optical-parameter LR is independent of the
+    # DIP network scheduler.
+    optical_params = [forward_model.kx, forward_model.ky,
+                      forward_model.phases, forward_model.mod_depth,
+                      forward_model.sigma]
+    dip_optim     = optim.Adam(dip_net.parameters(), lr=lr_dip)
+    optical_optim = optim.Adam(optical_params,        lr=lr_optical)
+    scheduler     = optim.lr_scheduler.ReduceLROnPlateau(
+        dip_optim, mode='min', factor=0.5, patience=200)
+
+    raw_target = raw_stack.unsqueeze(0).to(device)   # [1, 15, rH, rW]
+
+    checkpoint_imgs = {}
+    checkpoints     = set(range(100, iterations+1, 100))
+
+    for step in range(1, iterations + 1):
+        dip_optim.zero_grad()
+        optical_optim.zero_grad()
+
+        x_hat = dip_net(z)                    # [1, 1, H, W]
+        y_hat = forward_model(x_hat)          # [1, 15, rH, rW]
+
+        data_loss = F.mse_loss(y_hat, raw_target)
+        tv        = tv_loss(x_hat)
+        total     = data_loss + tv_weight * tv
+
+        total.backward()
+        dip_optim.step()
+        optical_optim.step()
+        scheduler.step(data_loss.item())
+
+        if step % 100 == 0 or step == 1:
+            m0   = forward_model.mod_depth[0].item()
+            ph0  = forward_model.phases[0].item()
+            kx0  = forward_model.kx[0].item()
+            sig  = forward_model.sigma.item()
+            print(f"Iter {step:04d} | "
+                  f"Total: {total.item():.5f} | "
+                  f"Data: {data_loss.item():.5f} | "
+                  f"TV: {tv.item():.5f}")
+            print(f"    -> mod[0]: {m0:.3f} | "
+                  f"phase[0]: {ph0:.3f} | "
+                  f"kx[0]: {kx0:.1f} | "
+                  f"sigma: {sig:.4f}")
+
+        if step in checkpoints:
+            with torch.no_grad():
+                x_np = x_hat.squeeze().cpu().numpy()
+                x_np = np.clip(x_np, 0, np.percentile(x_np, 99.9))
+                x_np = (x_np - x_np.min()) / (x_np.max() - x_np.min() + 1e-8)
+                checkpoint_imgs[step] = x_np
+
+    # Save trained weights
+    torch.save({
+        'dip_net':       dip_net.state_dict(),
+        'forward_model': forward_model.state_dict(),
+        'final_sigma':   forward_model.sigma.item(),
+        'final_kx':      forward_model.kx.detach().cpu().tolist(),
+        'final_ky':      forward_model.ky.detach().cpu().tolist(),
+        'final_phases':  forward_model.phases.detach().cpu().tolist(),
+        'final_mod':     forward_model.mod_depth.detach().cpu().tolist(),
+    }, os.path.join(OUTPUT_DIR, 'baseline_model.pt'))
+
+    return checkpoint_imgs, dip_net, z
+
+# =====================================================================
+# PART 7: Publication Plots
+# =====================================================================
+
+def generate_publication_plots(wf, dip_imgs, output_dir=OUTPUT_DIR):
+    """Outputs 03, 04, 05: trajectory, line profiles, Fourier expansion."""
+    steps_to_plot = [100, 500, 1000, 2000]
+
+    wf_up = F.interpolate(torch.from_numpy(wf).unsqueeze(0).unsqueeze(0),
+                          size=(1024, 1024), mode='bilinear').squeeze().numpy()
+    wf_n  = (wf_up - wf_up.min()) / (wf_up.max() - wf_up.min() + 1e-8)
+
+    # Output 03: DIP trajectory
+    fig, axes = plt.subplots(1, 5, figsize=(24, 5))
+    axes[0].imshow(wf_n, cmap='magma'); axes[0].set_title("Widefield Baseline"); axes[0].axis('off')
+    for idx, s in enumerate(steps_to_plot):
+        if s in dip_imgs:
+            axes[idx+1].imshow(dip_imgs[s], cmap='magma')
+            axes[idx+1].set_title(f"Baseline DIP (Iter {s})")
+            axes[idx+1].axis('off')
+    plt.suptitle("Baseline SIM DIP Optimization Trajectory", fontsize=13, weight='bold', y=1.02)
+    plt.savefig(f"{output_dir}/03_dip_trajectory.png", bbox_inches='tight', dpi=300)
+    plt.close()
+
+    final = dip_imgs[max(dip_imgs.keys())]
+
+    # Output 04: Line profile
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6), dpi=300)
+    axes[0].imshow(final, cmap='magma')
+    axes[0].axhline(y=512, color='cyan', linestyle='--', linewidth=2)
+    axes[0].set_title("Baseline Reconstruction"); axes[0].axis('off')
+    axes[1].plot(wf_n[512, :], color='gray', label='Widefield', alpha=0.8)
+    axes[1].plot(final[512, :], color='red',  label='Baseline DIP', linewidth=1.5)
+    axes[1].set_title("Line Profile"); axes[1].grid(True, alpha=0.4); axes[1].legend()
+    plt.savefig(f"{output_dir}/04_spatial_resolution_proof.png", bbox_inches='tight', dpi=300)
+    plt.close()
+
+    # Output 05: Fourier comparison
+    f_wf  = np.log(np.abs(np.fft.fftshift(np.fft.fft2(wf_n)))  + 1e-5)
+    f_dip = np.log(np.abs(np.fft.fftshift(np.fft.fft2(final)))  + 1e-5)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6), dpi=300)
+    axes[0].imshow(f_wf,  cmap='viridis'); axes[0].set_title("Widefield FFT");  axes[0].axis('off')
+    axes[1].imshow(f_dip, cmap='viridis'); axes[1].set_title("Baseline DIP FFT"); axes[1].axis('off')
+    plt.suptitle("Fourier Domain Comparison", fontsize=13, weight='bold')
+    plt.savefig(f"{output_dir}/05_fourier_domain_expansion.png", bbox_inches='tight', dpi=300)
+    plt.close()
+
+
+def generate_comparison_report(final_reconstruction, ground_truth_np, output_dir, dip_imgs):
+    """Outputs 06 and 07: comparison map and SSIM-vs-iteration curve."""
+    gt = (ground_truth_np - ground_truth_np.min()) / (ground_truth_np.max() - ground_truth_np.min() + 1e-8)
+    rec = (final_reconstruction - final_reconstruction.min()) / (final_reconstruction.max() - final_reconstruction.min() + 1e-8)
+
+    print("[*] Computing sub-pixel alignment via phase cross-correlation...")
+    detected_shift, _, _ = phase_cross_correlation(gt, rec, upsample_factor=10)
+    rec_aligned = ndimage_shift(rec, shift=detected_shift, order=3, mode='constant', cval=0)
+    rec_matched = match_histograms(rec_aligned, gt)
+
+    psnr = psnr_metric(gt, rec_matched, data_range=1.0)
+    ssim = ssim_metric(gt, rec_matched, data_range=1.0)
+
+    diff = np.abs(rec_matched - gt)
+    fig, axes = plt.subplots(1, 3, figsize=(20, 7), dpi=300)
+    axes[0].imshow(rec_matched, cmap='magma')
+    axes[0].set_title("Baseline DIP (Aligned)", fontsize=12, weight='bold'); axes[0].axis('off')
+    axes[1].imshow(gt, cmap='magma')
+    axes[1].set_title("Ground Truth (SIR)", fontsize=12, weight='bold'); axes[1].axis('off')
+    im = axes[2].imshow(diff, cmap='jet')
+    axes[2].set_title("Absolute Error Map", fontsize=12, weight='bold'); axes[2].axis('off')
+    fig.colorbar(im, ax=axes[2], fraction=0.046, pad=0.04)
+    plt.savefig(os.path.join(output_dir, '06_final_comparison_report.png'), bbox_inches='tight')
+    plt.close()
+
+    # Output 07: SSIM curve
+    ssim_hist, iter_hist = [], []
+    for step in sorted(dip_imgs.keys()):
+        img_c = dip_imgs[step].copy()
+        img_c = (img_c - img_c.min()) / (img_c.max() - img_c.min() + 1e-8)
+        aligned_c = ndimage_shift(img_c, shift=detected_shift, order=3, mode='constant', cval=0)
+        matched_c = match_histograms(aligned_c, gt)
+        ssim_hist.append(ssim_metric(gt, matched_c, data_range=1.0))
+        iter_hist.append(step)
+
+    plt.figure(figsize=(10, 6), dpi=300)
+    plt.plot(iter_hist, ssim_hist, marker='o', color='steelblue', label='SSIM vs SIR')
+    plt.plot(iter_hist[-1], ssim_hist[-1], 'ro', markersize=8,
+             label=f'Final (Iter {iter_hist[-1]})')
+    plt.title('Baseline DIP Reconstruction Fidelity', fontsize=14, weight='bold')
+    plt.xlabel('Training Iteration'); plt.ylabel('SSIM')
+    plt.grid(True, alpha=0.6); plt.legend(loc='lower right')
+    plt.savefig(os.path.join(output_dir, '07_ssim_vs_iteration.png'), bbox_inches='tight')
+    plt.close()
+
+    return ssim, psnr
+
+
+def generate_forward_model_diagnostic(raw_stack, forward_model, dip_net, z, output_dir, device):
+    """
+    Output 08: Forward Model Fidelity Diagnostic.
+    Shows measured vs predicted vs residual for frames 0, 5, 10
+    (one representative frame per orientation). Saved as 08_baseline_diagnostic.png.
+    """
+    print("\n[*] Executing Forward Model Fidelity Diagnostic...")
+    dip_net.eval()
+    with torch.no_grad():
+        x_hat = dip_net(z.to(device))
+        y_hat = forward_model(x_hat)
+
+    raw_np  = raw_stack.numpy()                     # [15, H, W]
+    pred_np = y_hat.squeeze(0).cpu().numpy()        # [15, H, W]
+
+    frames_to_show = [0, 5, 10]   # one per orientation
+    fig, axes = plt.subplots(len(frames_to_show), 3,
+                             figsize=(15, 5*len(frames_to_show)))
+    fig.suptitle("Baseline Forward Model Diagnostic", fontsize=16, weight='bold', y=1.01)
+
+    for row, f_idx in enumerate(frames_to_show):
+        meas = raw_np[f_idx]
+        pred = pred_np[f_idx]
+        res  = meas - pred
+        mse  = float(np.mean(res**2))
+
+        vmin = min(meas.min(), pred.min())
+        vmax = max(np.percentile(meas, 99.5), np.percentile(pred, 99.5))
+
+        axes[row, 0].imshow(meas, cmap='magma', vmin=vmin, vmax=vmax)
+        axes[row, 0].set_title(f"Measured #{f_idx}", fontsize=11)
+        axes[row, 0].axis('off')
+
+        axes[row, 1].imshow(pred, cmap='magma', vmin=vmin, vmax=vmax)
+        axes[row, 1].set_title(f"Predicted #{f_idx}", fontsize=11)
+        axes[row, 1].axis('off')
+
+        r_lim = max(np.abs(res).max(), 0.1)
+        im = axes[row, 2].imshow(res, cmap='RdBu_r', vmin=-r_lim, vmax=r_lim)
+        axes[row, 2].set_title(f"Residual (MSE: {mse:.5f})", fontsize=11)
+        axes[row, 2].axis('off')
+        fig.colorbar(im, ax=axes[row, 2], fraction=0.046, pad=0.04)
+
+    plt.tight_layout()
+    diag_path = os.path.join(output_dir, '08_baseline_diagnostic.png')
+    plt.savefig(diag_path, bbox_inches='tight', dpi=200)
+    plt.close()
+    print(f"[!] Check '{diag_path}' first.")
+    dip_net.train()
+
+
+def find_reference_image(folder_path):
+    if not folder_path or not os.path.exists(folder_path): return None
+    files = glob.glob(os.path.join(folder_path, '*.[tT][iI][fF]*'))
+    return files[0] if files else None
+
+# =====================================================================
+# Main
+# =====================================================================
+if __name__ == "__main__":
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"[*] Device: {device}")
+
+    RAW_PATH  = '/kaggle/input/datasets/anandvinodnair/cell-6-sim/Cell_6.tif'
+    GT_FOLDER = '/kaggle/input/datasets/anandvinodnair/actual-reconstructed-image'
+    OBJ_SHAPE = (1024, 1024)
+
+    # ── 1. Load Data ──────────────────────────────────────────────────
+    dataset    = SIMDataset(raw_stack_path=RAW_PATH, obj_shape=OBJ_SHAPE)
+    raw_stack  = dataset[0]
+    raw_h, raw_w = raw_stack.shape[1], raw_stack.shape[2]
+    widefield  = analyze_and_visualize_properties(raw_stack, output_dir=OUTPUT_DIR)
+
+    # ── 2. PCA frequency estimation ───────────────────────────────────
+    pca_kx, pca_ky, pca_phases = extract_parameters_pcasim(raw_stack, obj_shape=OBJ_SHAPE)
+
+    # ── 3. Build forward model ────────────────────────────────────────
+    forward_model = SIMBaselineForwardModel(
+        pca_kx, pca_ky, pca_phases,
+        image_shape=OBJ_SHAPE, raw_shape=(raw_h, raw_w), device=device
+    ).to(device)
+
+    # ── 4. Train ──────────────────────────────────────────────────────
+    dip_imgs, dip_net, z_noise = train_sim_baseline(
+        raw_stack, forward_model,
+        iterations=2000, tv_weight=0.01,
+        lr_dip=0.008, lr_optical=0.003,
+        device=device
+    )
+
+    # ── 5. Publication plots (03, 04, 05) ────────────────────────────
+    generate_publication_plots(widefield, dip_imgs, output_dir=OUTPUT_DIR)
+
+    # ── 6. Save final TIF ─────────────────────────────────────────────
+    final_reconstruction = dip_imgs[max(dip_imgs.keys())]
+    tiff.imwrite(os.path.join(OUTPUT_DIR, 'baseline_reconstruction.tif'),
+                 final_reconstruction.astype(np.float32))
+
+    # ── 7. Quantitative evaluation (06, 07) ──────────────────────────
+    ssim_val, psnr_val = 0.0, 0.0
+    GT_PATH = find_reference_image(GT_FOLDER)
+    if GT_PATH:
+        gt_raw = tiff.imread(GT_PATH).astype(np.float32)
+        if gt_raw.shape != final_reconstruction.shape:
+            gt_t   = torch.from_numpy(gt_raw).unsqueeze(0).unsqueeze(0)
+            gt_raw = F.interpolate(gt_t, size=final_reconstruction.shape,
+                                   mode='bilinear').squeeze().numpy()
+        ssim_val, psnr_val = generate_comparison_report(
+            final_reconstruction, gt_raw, OUTPUT_DIR, dip_imgs)
+
+    # ── 8. Forward model diagnostic (08) ─────────────────────────────
+    generate_forward_model_diagnostic(
+        raw_stack, forward_model, dip_net, z_noise, OUTPUT_DIR, device)
+
+    # ── Summary ───────────────────────────────────────────────────────
+    print("\n" + "="*50)
+    print(" BASELINE RESULTS (ABLATION MODEL A)")
+    print("="*50)
+    if GT_PATH:
+        print(f"SSIM: {ssim_val:.4f}")
+        print(f"PSNR: {psnr_val:.2f} dB")
+    print("="*50)
+    print(f"\n[!] All outputs saved to '{OUTPUT_DIR}'.")
